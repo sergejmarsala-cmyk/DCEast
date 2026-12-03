@@ -4,12 +4,13 @@
  * вставьте свои ключи из Firebase Console в объект FIREBASE_CONFIG.
  */
 export const FIREBASE_CONFIG = {
-  apiKey: "",
-  authDomain: "",
-  projectId: "",
-  storageBucket: "",
-  messagingSenderId: "",
-  appId: ""
+  apiKey: "AIzaSyD17FCDk-vfwiED_nIEcMZeaL_otHw1rQ0",
+    authDomain: "dceast-8215f.firebaseapp.com",
+    projectId: "dceast-8215f",
+    storageBucket: "dceast-8215f.firebasestorage.app",
+    messagingSenderId: "115353072573",
+    appId: "1:115353072573:web:8baacc46315d094e7118d4",
+    measurementId: "G-3MLJ01D3HX"
 };
 
 export const IS_CLOUD_ENABLED = Boolean(FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.projectId);
