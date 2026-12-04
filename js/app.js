@@ -39,6 +39,19 @@ import {
   parsePowerBIHours,
   renderImportPreviewRows
 } from './import-export.js';
+import {
+  getAuth,
+  onAuthStateChanged
+} from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
+import {
+  getFirestore,
+  doc,
+  getDoc,
+  collection,
+  query,
+  where,
+  getDocs
+} from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js';
 
 // =========================================================================
 // INITIAL DATA & STATE
@@ -156,6 +169,68 @@ let editingCellContext = null;
 let pendingImportRows = [];
 let lastImportFile = null;
 let lastRemoteHighlight = null;
+
+// =========================================================================
+// FIRESTORE USER ROLE RESOLVER
+// =========================================================================
+async function resolveUserFromFirestore(firebaseUser, fallbackEmail = '') {
+  const email = (firebaseUser?.email || fallbackEmail || '').trim().toLowerCase();
+  const db = getFirestore();
+
+  // 1. Основной способ: читаем документ users/{uid}
+  if (firebaseUser?.uid) {
+    try {
+      const byUidSnap = await getDoc(doc(db, 'users', firebaseUser.uid));
+      if (byUidSnap.exists()) {
+        return normalizeUser({
+          uid: firebaseUser.uid,
+          email,
+          ...byUidSnap.data()
+        });
+      }
+    } catch (err) {
+      console.warn('Не удалось прочитать users/{uid} из Firestore:', err);
+    }
+  }
+
+  // 2. Запасной способ: ищем документ в коллекции users по полю email
+  if (email) {
+    try {
+      const q = query(collection(db, 'users'), where('email', '==', email));
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        const docSnap = snap.docs[0];
+        return normalizeUser({
+          uid: firebaseUser?.uid || docSnap.id,
+          email,
+          ...docSnap.data()
+        });
+      }
+    } catch (err) {
+      console.warn('Не удалось выполнить поиск пользователя по email в Firestore:', err);
+    }
+  }
+
+  // 3. Безопасная роль по умолчанию, если документ в Firestore ещё не создан
+  return normalizeUser({
+    uid: firebaseUser?.uid || '',
+    email,
+    role: 'user',
+    warehouseAccess: 'wh_kharkiv',
+    departmentAccess: 'Скан/Сборка/Упаковка',
+    employeeId: ''
+  });
+}
+
+function syncUserCache(resolvedUser) {
+  const existingIdx = state.users.findIndex(u => u.email === resolvedUser.email);
+  if (existingIdx >= 0) {
+    state.users[existingIdx] = resolvedUser;
+  } else {
+    state.users.push(resolvedUser);
+  }
+  persistLocalState();
+}
 
 // =========================================================================
 // REALTIME SYNC ENGINE
@@ -875,33 +950,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     const email = document.getElementById('auth-email').value.trim().toLowerCase();
     const password = document.getElementById('auth-password').value;
 
+    let firebaseUser = null;
     if (IS_CLOUD_ENABLED) {
       try {
-        await syncEngine.signInCloud(email, password);
+        const cred = await syncEngine.signInCloud(email, password);
+        firebaseUser = cred?.user || getAuth().currentUser;
       } catch (err) {
         showToast('Ошибка входа Firebase Auth: ' + err.message, 'error');
         return;
       }
     }
 
-    let userRecord = state.users.find(u => u.email === email);
-    if (!userRecord) {
-      // Безопасный дефолт: новый незарегистрированный пользователь получает права только 'user'
-      userRecord = normalizeUser({
-        email,
-        role: 'user',
-        warehouseAccess: 'wh_kharkiv',
-        departmentAccess: 'Скан/Сборка/Упаковка',
-        employeeId: ''
-      });
-      state.users.push(userRecord);
-      saveMetaAndBroadcast();
+    let userRecord;
+    if (IS_CLOUD_ENABLED) {
+      userRecord = await resolveUserFromFirestore(firebaseUser, email);
+    } else {
+      userRecord = state.users.find(u => u.email === email);
+      if (!userRecord) {
+        userRecord = normalizeUser({
+          email,
+          role: 'user',
+          warehouseAccess: 'wh_kharkiv',
+          departmentAccess: 'Скан/Сборка/Упаковка',
+          employeeId: ''
+        });
+      }
     }
 
+    syncUserCache(userRecord);
     currentUser = normalizeUser(userRecord);
     localStorage.setItem(SESSION_KEY, JSON.stringify(currentUser));
     enterApp();
-    showToast(`Вход выполнен: ${currentUser.email} (${ROLE_LABELS[currentUser.role]})`, 'success');
+    showToast(`Вход выполнен: ${currentUser.email} (${ROLE_LABELS[currentUser.role] || currentUser.role})`, 'success');
   });
 
   // Global click delegation
@@ -1110,7 +1190,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     showToast(`Права для ${email} сохранены`, 'success');
   });
 
-  if (currentUser) {
+  // Восстановление сессии и обновление роли с сервера Firestore
+  if (IS_CLOUD_ENABLED) {
+    onAuthStateChanged(getAuth(), async (fbUser) => {
+      if (fbUser) {
+        const freshUser = await resolveUserFromFirestore(fbUser, fbUser.email);
+        syncUserCache(freshUser);
+        currentUser = freshUser;
+        localStorage.setItem(SESSION_KEY, JSON.stringify(currentUser));
+        enterApp();
+      } else if (currentUser) {
+        enterApp();
+      }
+    });
+  } else if (currentUser) {
     enterApp();
   }
 });
