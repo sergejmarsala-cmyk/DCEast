@@ -10,8 +10,11 @@ export class RealtimeSyncEngine {
   constructor(onRemotePatch) {
     this.onRemotePatch = onRemotePatch;
     this.clientId = 'client_' + Math.random().toString(36).slice(2, 10);
+    this.app = null;
     this.db = null;
     this.auth = null;
+    this.firestoreFns = null;
+    this.authFns = null;
     this.unsubscribes = [];
     this.channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(SYNC_CHANNEL_NAME) : null;
 
@@ -35,18 +38,36 @@ export class RealtimeSyncEngine {
       return { mode: 'local', connected: false };
     }
     try {
-      const [{ initializeApp }, { getFirestore, doc, onSnapshot, setDoc, updateDoc, collection }, { getAuth, signInWithEmailAndPassword }] =
-        await Promise.all([
-          import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js'),
-          import('https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js'),
-          import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js')
-        ]);
+      const [
+        { initializeApp },
+        { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, onSnapshot },
+        { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged }
+      ] = await Promise.all([
+        import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js'),
+        import('https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js'),
+        import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js')
+      ]);
 
-      const app = initializeApp(FIREBASE_CONFIG);
-      this.db = getFirestore(app);
-      this.auth = getAuth(app);
-      this.firestoreFns = { doc, onSnapshot, setDoc, updateDoc, collection };
-      this.authFns = { signInWithEmailAndPassword };
+      this.app = initializeApp(FIREBASE_CONFIG);
+      this.db = getFirestore(this.app);
+      this.auth = getAuth(this.app);
+      this.firestoreFns = {
+        doc,
+        getDoc,
+        setDoc,
+        updateDoc,
+        deleteDoc,
+        collection,
+        query,
+        where,
+        getDocs,
+        onSnapshot
+      };
+      this.authFns = {
+        signInWithEmailAndPassword,
+        signOut,
+        onAuthStateChanged
+      };
 
       return { mode: 'firebase', connected: true };
     } catch (err) {
@@ -55,10 +76,96 @@ export class RealtimeSyncEngine {
     }
   }
 
+  onAuthStateChange(callback) {
+    if (!this.auth || !this.authFns?.onAuthStateChanged) return () => {};
+    return this.authFns.onAuthStateChanged(this.auth, callback);
+  }
+
   async signInCloud(email, password) {
     if (!this.auth || !this.authFns) return null;
     const cred = await this.authFns.signInWithEmailAndPassword(this.auth, email, password);
     return cred.user;
+  }
+
+  async signOutCloud() {
+    if (!this.auth || !this.authFns?.signOut) return;
+    await this.authFns.signOut(this.auth);
+  }
+
+  async fetchUserProfileFromFirestore(firebaseUser, fallbackEmail = '') {
+    const email = (firebaseUser?.email || fallbackEmail || '').trim().toLowerCase();
+    if (!this.db || !this.firestoreFns) {
+      return { uid: firebaseUser?.uid || '', email, role: 'user' };
+    }
+
+    const { doc, getDoc, collection, query, where, getDocs } = this.firestoreFns;
+
+    // 1. Основной путь: документ users/{uid}
+    if (firebaseUser?.uid) {
+      try {
+        const byUidSnap = await getDoc(doc(this.db, 'users', firebaseUser.uid));
+        if (byUidSnap.exists()) {
+          return {
+            uid: firebaseUser.uid,
+            email,
+            ...byUidSnap.data()
+          };
+        }
+      } catch (err) {
+        console.warn('Ошибка чтения users/{uid}:', err);
+      }
+    }
+
+    // 2. Запасной путь: поиск документа в users по полю email
+    if (email) {
+      try {
+        const q = query(collection(this.db, 'users'), where('email', '==', email));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const docSnap = snap.docs[0];
+          return {
+            uid: firebaseUser?.uid || docSnap.id,
+            email,
+            ...docSnap.data()
+          };
+        }
+      } catch (err) {
+        console.warn('Ошибка поиска пользователя по email в users:', err);
+      }
+    }
+
+    return {
+      uid: firebaseUser?.uid || '',
+      email,
+      role: 'user',
+      warehouseAccess: 'wh_kharkiv',
+      departmentAccess: 'Скан/Сборка/Упаковка',
+      employeeId: ''
+    };
+  }
+
+  async saveUserPermissionToFirestore(userPayload) {
+    if (!this.db || !this.firestoreFns) return;
+    const { doc, setDoc, collection, query, where, getDocs } = this.firestoreFns;
+    const cleanEmail = (userPayload.email || '').trim().toLowerCase();
+    if (!cleanEmail) return;
+
+    let targetRef = null;
+
+    if (userPayload.uid) {
+      targetRef = doc(this.db, 'users', userPayload.uid);
+    } else {
+      const q = query(collection(this.db, 'users'), where('email', '==', cleanEmail));
+      const snap = await getDocs(q);
+      targetRef = !snap.empty ? snap.docs[0].ref : doc(this.db, 'users', cleanEmail);
+    }
+
+    await setDoc(targetRef, {
+      ...userPayload,
+      email: cleanEmail,
+      _lastUpdatedBy: this.clientId,
+      _updatedAt: Date.now()
+    }, { merge: true });
   }
 
   subscribeToWorkspace(periodKey) {
